@@ -11,7 +11,7 @@ function fixture(t) {
   const CODEX_HOME = path.join(HOME, ".codex");
   fs.mkdirSync(CODEX_HOME);
   const env = { HOME, CODEX_HOME, TERM_PROGRAM: "Codex" };
-  const root = path.join(HOME, ".claude/statusbar");
+  const root = path.join(HOME, ".agentbar");
   const file = (id = "a") => path.join(root, "codex.d", id + ".json");
   const read = () => JSON.parse(fs.readFileSync(file()));
   const config = path.join(CODEX_HOME, "hooks.json");
@@ -20,8 +20,9 @@ function fixture(t) {
   // No LaunchServices, process inspection, or access to the user's real hooks.
   const run = (event, id = "a", tool_name = "") => execFileSync(process.execPath, ["-e", `
     const cp = require("node:child_process");
-    cp.spawnSync = () => ({ status: 1 });
-    cp.spawn = () => {
+    cp.spawnSync = (_, args) => ({ status: args[1] === "AgentBar" ? 1 : 0 });
+    cp.spawn = (_, args) => {
+      if (args[2] !== "com.local.agentbar") throw Error("Unexpected bundle id");
       require("node:fs").appendFileSync(process.env.HOME + "/launch", "x");
       return { on() { return this }, unref() {} };
     };
@@ -102,4 +103,23 @@ test("install and removal are idempotent and preserve other hooks and settings",
   fs.writeFileSync(config, "invalid");
   assert.throws(() => install());
   assert.equal(fs.readFileSync(config, "utf8"), "invalid");
+});
+
+test("Codex migration replaces old commands exactly once without removing other handlers", t => {
+  const { config, install } = fixture(t);
+  const old = 'PATH="/opt/homebrew/bin:/usr/local/bin${PATH:+:$PATH}" exec node "/Applications/Claude Status Bar.app/Contents/Resources/codex.js"';
+  const keep = { type: "command", command: "LidAwake idle" };
+  const legacy = { type: "command", command: old };
+  fs.writeFileSync(config, JSON.stringify({ hooks: {
+    Stop: [{ hooks: [legacy, keep] }, { hooks: [legacy] }]
+  } }));
+  install();
+  install();
+  const installed = JSON.parse(fs.readFileSync(config, "utf8"));
+  assert.deepEqual(installed.hooks.Stop, [
+    { hooks: [keep] },
+    { hooks: [{ type: "command", command: old.replace("Claude Status Bar.app", "AgentBar.app") }] }
+  ]);
+  install("--uninstall");
+  assert.deepEqual(JSON.parse(fs.readFileSync(config, "utf8")), { hooks: { Stop: [{ hooks: [keep] }] } });
 });

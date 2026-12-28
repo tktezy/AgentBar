@@ -1,7 +1,12 @@
-# Changelog
+# AgentBar changelog
 
-All notable changes to Claude Status Bar are documented here. This project follows
-[Semantic Versioning](https://semver.org/).
+## Unreleased
+
+- Added separate Claude Code and Codex session indicators.
+- Renamed the app to AgentBar and moved local state to `~/.agentbar`. The app imports preferences and the installers migrate hook commands.
+- Removed upstream update checks.
+
+## Upstream Claude Status Bar history
 
 ## [0.4.5] - 2026-09-18
 

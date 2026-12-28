@@ -5,7 +5,8 @@ const os = require("node:os");
 const path = require("node:path");
 
 const file = path.join(process.env.CODEX_HOME || path.join(os.homedir(), ".codex"), "hooks.json");
-const command = 'PATH="/opt/homebrew/bin:/usr/local/bin${PATH:+:$PATH}" exec node "/Applications/Claude Status Bar.app/Contents/Resources/codex.js"';
+const command = 'PATH="/opt/homebrew/bin:/usr/local/bin${PATH:+:$PATH}" exec node "/Applications/AgentBar.app/Contents/Resources/codex.js"';
+const legacyCommand = command.replace("/AgentBar.app/", "/Claude Status Bar.app/");
 const events = ["SessionStart", "UserPromptSubmit", "PreToolUse", "PermissionRequest",
   "PostToolUse", "Stop", "Interrupt", "SessionEnd"];
 
@@ -25,7 +26,7 @@ function configure(remove) {
   for (const event of events) {
     const groups = hooks[event] ?? [];
     const others = groups.flatMap(group => {
-      const kept = group.hooks.filter(h => h.type !== "command" || h.command !== command);
+      const kept = group.hooks.filter(h => h.type !== "command" || (h.command !== command && h.command !== legacyCommand));
       if (kept.length === group.hooks.length) return [group];
       return kept.length ? [{ ...group, hooks: kept }] : [];
     });
@@ -37,7 +38,7 @@ function configure(remove) {
   if (original !== undefined && JSON.stringify(config) === JSON.stringify(JSON.parse(original))) return;
   fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
   if (original !== undefined) {
-    fs.writeFileSync(file + ".statusbar-" + Date.now() + ".bak", original, { flag: "wx", mode: 0o600 });
+    fs.writeFileSync(file + ".agentbar-" + Date.now() + ".bak", original, { flag: "wx", mode: 0o600 });
   }
   const tmp = file + "." + process.pid + ".tmp";
   fs.writeFileSync(tmp, JSON.stringify(config, null, 2) + "\n", { flag: "wx", mode: 0o600 });
