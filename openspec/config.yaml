@@ -1,0 +1,4 @@
+schema: spec-driven
+context: |
+  Personal fork of Claude Status Bar for macOS 12+. Swift and Cocoa, Node.js hooks.
+  Test hooks with a temporary HOME. Build the universal app with ./build.sh.
