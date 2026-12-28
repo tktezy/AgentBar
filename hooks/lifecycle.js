@@ -6,9 +6,9 @@ const os = require("os");
 const path = require("path");
 const cp = require("child_process");
 
-const BUNDLE_ID = "com.local.claudestatusbar";
-const EXEC = "ClaudeStatusBar";
-const dir = path.join(os.homedir(), ".claude", "statusbar");
+const BUNDLE_ID = "com.local.agentbar";
+const EXEC = "AgentBar";
+const dir = path.join(os.homedir(), ".agentbar");
 const stateDir = path.join(dir, "state.d");
 const event = process.argv[2];
 

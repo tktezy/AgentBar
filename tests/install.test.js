@@ -44,7 +44,7 @@ const hookCommands = (settings) => {
     .map((hook) => hook.command || "");
 };
 
-const statusBarCommands = (settings) =>
+const agentBarCommands = (settings) =>
   hookCommands(settings).filter((command) => command.startsWith(nodePathPrefix));
 
 const shellQuote = (value) => `'${value.replace(/'/g, `'\\''`)}'`;
@@ -90,9 +90,9 @@ test("installs portable, quoted hook commands and replaces stale hooks", (t) => 
 
   const settings = readSettings(home);
   const allCommands = hookCommands(settings);
-  const commands = statusBarCommands(settings);
-  const updatePath = path.join(claudeDir, "statusbar", "update.js");
-  const lifecyclePath = path.join(claudeDir, "statusbar", "lifecycle.js");
+  const commands = agentBarCommands(settings);
+  const updatePath = path.join(home, ".agentbar", "update.js");
+  const lifecyclePath = path.join(home, ".agentbar", "lifecycle.js");
 
   assert.equal(settings.customSetting, true);
   assert.equal(fs.existsSync(oldAgentPlist), false);
@@ -108,8 +108,8 @@ test("installs portable, quoted hook commands and replaces stale hooks", (t) => 
   fs.mkdirSync(fixtureBin);
   fs.symlinkSync(process.execPath, path.join(fixtureBin, "node"));
   const statePath = path.join(
-    claudeDir,
-    "statusbar",
+    home,
+    ".agentbar",
     "state.d",
     "quoted-path-test.json",
   );
@@ -145,7 +145,7 @@ test("installs portable, quoted hook commands and replaces stale hooks", (t) => 
     1,
   );
   assert.deepEqual(
-    JSON.parse(fs.readFileSync(`${settingsPath}.bak-statusbar`, "utf8")),
+    JSON.parse(fs.readFileSync(`${settingsPath}.bak-agentbar`, "utf8")),
     original,
   );
 
@@ -155,7 +155,7 @@ test("installs portable, quoted hook commands and replaces stale hooks", (t) => 
 
   runUninstaller(home);
   const uninstalled = readSettings(home);
-  assert.equal(statusBarCommands(uninstalled).length, 0);
+  assert.equal(agentBarCommands(uninstalled).length, 0);
   assert.equal(uninstalled.customSetting, true);
   assert.equal(
     uninstalled.hooks.PreToolUse.flatMap((entry) => entry.hooks).filter(
@@ -166,7 +166,7 @@ test("installs portable, quoted hook commands and replaces stale hooks", (t) => 
 });
 
 test("reinstalling is idempotent", (t) => {
-  const home = fs.mkdtempSync(path.join(os.tmpdir(), "claude status bar test-"));
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), "agentbar test-"));
   t.after(() => fs.rmSync(home, { recursive: true, force: true }));
 
   runInstaller(home);
@@ -175,11 +175,11 @@ test("reinstalling is idempotent", (t) => {
   const second = readSettings(home);
 
   assert.deepEqual(second, first);
-  assert.equal(statusBarCommands(second).length, 8);
+  assert.equal(agentBarCommands(second).length, 8);
 });
 
 test("an empty inherited PATH never searches the working directory", (t) => {
-  const home = fs.mkdtempSync(path.join(os.tmpdir(), "claude status bar security test-"));
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), "agentbar security test-"));
   t.after(() => fs.rmSync(home, { recursive: true, force: true }));
 
   runInstaller(home);
@@ -220,4 +220,28 @@ test("an empty inherited PATH never searches the working directory", (t) => {
     (error) => error.status === 127,
   );
   assert.equal(fs.existsSync(canaryPath), false);
+});
+
+test("Claude migration preserves layout and unrelated commands in the old directory", t => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), "agentbar migration '-"));
+  t.after(() => fs.rmSync(home, { recursive: true, force: true }));
+  const old = path.join(home, ".claude", "statusbar");
+  fs.mkdirSync(old, { recursive: true });
+  fs.writeFileSync(path.join(old, "uiconfig.json"), '{"boxWidth":321}');
+  const layout = path.join(home, ".agentbar", "uiconfig.json");
+  const keep = { type: "command", command: "node " + shellQuote(path.join(old, "custom.js")) + " start" };
+  const legacy = { type: "command", command: nodePathPrefix + shellQuote(path.join(old, "lifecycle.js")) + " start" };
+  fs.writeFileSync(path.join(home, ".claude", "settings.json"), JSON.stringify({
+    hooks: { SessionStart: [{ hooks: [legacy, keep] }] }
+  }));
+  runInstaller(home);
+  assert.equal(fs.readFileSync(layout, "utf8"), '{"boxWidth":321}');
+  fs.writeFileSync(layout, '{"boxWidth":450}');
+  runInstaller(home);
+  assert.equal(fs.readFileSync(layout, "utf8"), '{"boxWidth":450}');
+  const commands = agentBarCommands(readSettings(home));
+  assert.equal(commands.length, 8);
+  assert.ok(commands.every(c => c.includes("/.agentbar/")));
+  runUninstaller(home);
+  assert.deepEqual(readSettings(home), { hooks: { SessionStart: [{ hooks: [keep] }] } });
 });

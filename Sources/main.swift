@@ -243,73 +243,17 @@ final class SessionRowView: NSView {
     override func mouseDown(with event: NSEvent) { onClick?() }
 }
 
-// Custom view for the same reason as SessionRowView (a trailing-edge icon needs a flexible
-// spacer; a plain menu item can't cross the shortcut/submenu-arrow gutter), with the same
-// self-drawn hover highlight.
-final class CopyRowView: NSView {
-    private let label = NSTextField(labelWithString: "")
-    private let icon = NSImageView()
-    private let highlightView = NSVisualEffectView()
-    private let command: String
-    private let pad: CGFloat = 14, rowH: CGFloat = 24, iconSize: CGFloat = 15
-    private var copied = false
-
-    init(title: String, command: String, width: CGFloat) {
-        self.command = command
-        super.init(frame: NSRect(x: 0, y: 0, width: width, height: rowH))
-        autoresizingMask = [.width]
-        highlightView.material = .selection
-        highlightView.state = .active
-        highlightView.isEmphasized = true
-        highlightView.wantsLayer = true
-        highlightView.layer?.cornerRadius = 5
-        highlightView.isHidden = true
-        addSubview(highlightView)
-        label.font = .menuFont(ofSize: 0)
-        label.textColor = .labelColor
-        label.stringValue = title
-        label.sizeToFit()
-        label.setFrameOrigin(NSPoint(x: pad, y: (rowH - label.frame.height) / 2))
-        label.autoresizingMask = [.maxXMargin]
-        addSubview(label)
-        icon.image = NSImage(systemSymbolName: "square.on.square", accessibilityDescription: "Copy")
-        icon.contentTintColor = .secondaryLabelColor
-        icon.imageScaling = .scaleProportionallyUpOrDown
-        icon.frame = NSRect(x: width - pad - iconSize, y: (rowH - iconSize) / 2, width: iconSize, height: iconSize)
-        icon.autoresizingMask = [.minXMargin]
-        addSubview(icon)
-        toolTip = command
+// Only user preferences carry over. AgentBar must run its own hook installer.
+func importLegacyPreferences(into defaults: UserDefaults) {
+    let flag = "importedLegacyPreferences"
+    guard !defaults.bool(forKey: flag) else { return }
+    let previous = defaults.persistentDomain(forName: "com.local.claudestatusbar") ?? [:]
+    let keys = ["showTimer", "showLabel", "soundThreshold", "iconSystem", "animStyle",
+                "codex.showTimer", "codex.showLabel", "codex.soundThreshold", "hideIdleAfter"]
+    for key in keys where defaults.object(forKey: key) == nil {
+        if let value = previous[key] { defaults.set(value, forKey: key) }
     }
-    required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
-
-    override func updateTrackingAreas() {
-        super.updateTrackingAreas()
-        trackingAreas.forEach(removeTrackingArea)
-        addTrackingArea(NSTrackingArea(rect: bounds, options: [.mouseEnteredAndExited, .activeAlways, .inVisibleRect], owner: self))
-    }
-    override func mouseEntered(with event: NSEvent) { setHover(true) }
-    override func mouseExited(with event: NSEvent) { setHover(false) }
-    private func setHover(_ h: Bool) {
-        highlightView.isHidden = !h
-        label.textColor = h ? .white : .labelColor
-        icon.contentTintColor = h ? .white : (copied ? .labelColor : .secondaryLabelColor)
-    }
-    override func layout() {
-        super.layout()
-        highlightView.frame = bounds.insetBy(dx: 5, dy: 0)
-    }
-    override func mouseDown(with event: NSEvent) {
-        let pb = NSPasteboard.general
-        pb.clearContents()
-        pb.setString(command, forType: .string)
-        copied = true
-        icon.image = NSImage(systemSymbolName: "checkmark", accessibilityDescription: "Copied")
-        icon.contentTintColor = .white  // click happens mid-hover; setHover keeps it labelColor otherwise
-        // Give the checkmark a beat to register before the menu closes.
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) { [weak self] in
-            self?.enclosingMenuItem?.menu?.cancelTracking()
-        }
-    }
+    defaults.set(true, forKey: flag)
 }
 
 final class StatusController: NSObject, NSMenuDelegate {
@@ -497,7 +441,7 @@ final class StatusController: NSObject, NSMenuDelegate {
     init(provider: Provider, stateDir: String? = nil) {
         self.provider = provider
         let folder = provider == .claude ? "state.d" : "codex.d"
-        self.stateDir = stateDir ?? (NSHomeDirectory() as NSString).appendingPathComponent(".claude/statusbar/" + folder)
+        self.stateDir = stateDir ?? (NSHomeDirectory() as NSString).appendingPathComponent(".agentbar/" + folder)
         super.init()
         statusItem.isVisible = false
         let d = UserDefaults.standard
@@ -517,26 +461,8 @@ final class StatusController: NSObject, NSMenuDelegate {
     // One-time app setup, shared by both menu bar items.
     func startAppServices() {
         observeDesktopApp()
-        try? FileManager.default.removeItem(atPath: (NSHomeDirectory() as NSString).appendingPathComponent(".claude/statusbar/quit-intent"))
-        removeOldNamedBundle()
+        try? FileManager.default.removeItem(atPath: (NSHomeDirectory() as NSString).appendingPathComponent(".agentbar/quit-intent"))
         ensureHooksInstalled()
-        checkForUpdate()
-    }
-
-    // 0.4.0 rename transition ("ClaudeStatusBar.app" to "Claude Status Bar.app"): Finder won't
-    // replace across different filenames, so a manual DMG update leaves the old-named copy behind;
-    // remove it on launch. Guarded by bundle id so a fork or unrelated app at that path is never
-    // touched, and skipped when running FROM that path (old-named dev builds).
-    func removeOldNamedBundle() {
-        let old = "/Applications/ClaudeStatusBar.app"
-        guard Bundle.main.bundlePath != old,
-              let info = NSDictionary(contentsOfFile: old + "/Contents/Info.plist"),
-              info["CFBundleIdentifier"] as? String == "com.local.claudestatusbar" else { return }
-        for app in NSWorkspace.shared.runningApplications
-            where app.bundleURL?.path == old && app.processIdentifier != ProcessInfo.processInfo.processIdentifier {
-            app.forceTerminate()
-        }
-        try? FileManager.default.removeItem(atPath: old)
     }
 
     // Re-runs on first install AND on every version change, so upgrades pick up hook
@@ -548,7 +474,7 @@ final class StatusController: NSObject, NSMenuDelegate {
               let installer = Bundle.main.path(forResource: "install", ofType: "js") else { return }
         DispatchQueue.global().async {
             guard let node = Self.locateNode() else {
-                NSLog("ClaudeStatusBar: could not find node; hooks not installed (will retry next launch)")
+                NSLog("AgentBar: could not find node; hooks not installed (will retry next launch)")
                 return
             }
             let task = Process()
@@ -595,63 +521,7 @@ final class StatusController: NSObject, NSMenuDelegate {
         return nil
     }
 
-    // MARK: update check
-
     var currentVersion: String { (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "0" }
-    let releaseAPIURL = "https://api.github.com/repos/m1ckc3s/claude-status-bar/releases/latest"
-    let releasePageURL = "https://github.com/m1ckc3s/claude-status-bar/releases/latest"
-    // Homebrew: the cask lags a GitHub release by up to ~a day (autobump), so brew-managed
-    // installs gate "update available" on the CASK version, so the copy command always works
-    // when offered. Public JSON, nothing sent anywhere (same privacy story as the GitHub check).
-    let brewCaskAPIURL = "https://formulae.brew.sh/api/cask/claude-status-bar.json"
-    let brewUpgradeCommand = "brew upgrade --cask claude-status-bar"
-    // The trailing `open` matters: brew only copies the app, and the first launch of the new copy
-    // is what installs hooks and removes the old-named bundle (0.4.0 rename transition).
-    let brewInstallCommand = "brew install --cask claude-status-bar && open -a \"Claude Status Bar\""
-    var brewManaged: Bool {
-        FileManager.default.fileExists(atPath: "/opt/homebrew/Caskroom/claude-status-bar")
-            || FileManager.default.fileExists(atPath: "/usr/local/Caskroom/claude-status-bar")
-    }
-
-    // Once/day: cache GitHub's latest release tag in UserDefaults. Nothing sent to us.
-    func checkForUpdate() {
-        let d = UserDefaults.standard
-        let now = Date().timeIntervalSince1970
-        if now - d.double(forKey: "lastUpdateCheck") < 86400 { return }
-        guard let url = URL(string: releaseAPIURL) else { return }
-        var req = URLRequest(url: url)
-        req.setValue("ClaudeStatusBar", forHTTPHeaderField: "User-Agent") // GitHub API requires a UA
-        URLSession.shared.dataTask(with: req) { data, _, _ in
-            guard let data = data,
-                  let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-                  let tag = obj["tag_name"] as? String else { return }
-            let ver = tag.hasPrefix("v") ? String(tag.dropFirst()) : tag
-            UserDefaults.standard.set(ver, forKey: "latestVersion")
-            UserDefaults.standard.set(now, forKey: "lastUpdateCheck")
-        }.resume()
-        guard let brewURL = URL(string: brewCaskAPIURL) else { return }
-        URLSession.shared.dataTask(with: URLRequest(url: brewURL)) { data, _, _ in
-            guard let data = data,
-                  let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-                  let ver = obj["version"] as? String else { return }
-            UserDefaults.standard.set(ver, forKey: "brewCaskVersion")
-        }.resume()
-    }
-
-    // Numeric component-wise compare so "0.0.10" > "0.0.9".
-    func versionIsNewer(_ a: String, than b: String) -> Bool {
-        let pa = a.split(separator: ".").map { Int($0) ?? 0 }
-        let pb = b.split(separator: ".").map { Int($0) ?? 0 }
-        for i in 0..<max(pa.count, pb.count) {
-            let x = i < pa.count ? pa[i] : 0, y = i < pb.count ? pb[i] : 0
-            if x != y { return x > y }
-        }
-        return false
-    }
-
-    @objc func openLatestRelease() {
-        if let url = URL(string: releasePageURL) { NSWorkspace.shared.open(url) }
-    }
 
     // MARK: menu
 
@@ -659,7 +529,6 @@ final class StatusController: NSObject, NSMenuDelegate {
     // to live-update the per-session elapsed clocks. menuNeedsUpdate rebuilds the rows on each open.
     func menuWillOpen(_ menu: NSMenu) {
         menuIsOpen = true
-        checkForUpdate() // once daily, shared by both providers
     }
     func menuDidClose(_ menu: NSMenu) {
         menuIsOpen = false
@@ -765,29 +634,8 @@ final class StatusController: NSObject, NSMenuDelegate {
         menu.addItem(soundParent)
 
         menu.addItem(.separator())
-        menu.addItem(NSMenuItem(title: "Version \(currentVersion)", action: nil, keyEquivalent: ""))
-        if let latest = UserDefaults.standard.string(forKey: "latestVersion"), versionIsNewer(latest, than: currentVersion) {
-            let width = CGFloat(uiConfig()["boxWidth"] ?? 300)
-            let brewVer = UserDefaults.standard.string(forKey: "brewCaskVersion")
-            if brewManaged {
-                // Silent until the cask catches up (autobump lag): never offer a command that
-                // would report "already up to date".
-                if let bv = brewVer, versionIsNewer(bv, than: currentVersion) {
-                    let title = "Update to \(bv) via brew"
-                    let it = NSMenuItem(title: title, action: nil, keyEquivalent: "")
-                    it.view = CopyRowView(title: title, command: brewUpgradeCommand, width: width)
-                    menu.addItem(it)
-                }
-            } else {
-                let up = NSMenuItem(title: "Update to \(latest)", action: #selector(openLatestRelease), keyEquivalent: "")
-                up.target = self
-                menu.addItem(up)
-                let sw = NSMenuItem(title: "Switch to Homebrew", action: nil, keyEquivalent: "")
-                sw.view = CopyRowView(title: "Switch to Homebrew", command: brewInstallCommand, width: width)
-                menu.addItem(sw)
-            }
-        }
-        let q = NSMenuItem(title: "Quit", action: #selector(quit), keyEquivalent: "q")
+        menu.addItem(NSMenuItem(title: "AgentBar \(currentVersion)", action: nil, keyEquivalent: ""))
+        let q = NSMenuItem(title: "Quit AgentBar", action: #selector(quit), keyEquivalent: "q")
         q.target = self
         menu.addItem(q)
     }
@@ -851,10 +699,10 @@ final class StatusController: NSObject, NSMenuDelegate {
         return line
     }
 
-    // Live layout knobs read fresh from ~/.claude/statusbar/uiconfig.json each render, so numeric
+    // Live layout knobs read fresh from ~/.agentbar/uiconfig.json each render, so numeric
     // tweaks (timer column, pill offset, gap) take effect on the next menu open with NO rebuild.
     func uiConfig() -> [String: Double] {
-        let p = (NSHomeDirectory() as NSString).appendingPathComponent(".claude/statusbar/uiconfig.json")
+        let p = (NSHomeDirectory() as NSString).appendingPathComponent(".agentbar/uiconfig.json")
         guard let d = FileManager.default.contents(atPath: p),
               let j = try? JSONSerialization.jsonObject(with: d) as? [String: Any] else { return [:] }
         return j.compactMapValues { ($0 as? NSNumber)?.doubleValue }
@@ -1014,7 +862,7 @@ final class StatusController: NSObject, NSMenuDelegate {
     // The marker keeps update.js's self-relaunch from undoing an explicit Quit; cleared on the
     // next SessionStart (lifecycle.js) or the next manual launch (below), whichever comes first.
     @objc func quit() {
-        let marker = (NSHomeDirectory() as NSString).appendingPathComponent(".claude/statusbar/quit-intent")
+        let marker = (NSHomeDirectory() as NSString).appendingPathComponent(".agentbar/quit-intent")
         FileManager.default.createFile(atPath: marker, contents: nil)
         NSApp.terminate(nil)
     }
@@ -1688,6 +1536,7 @@ runStatusBarTests()
 #else
 let app = NSApplication.shared
 app.setActivationPolicy(.accessory)
+importLegacyPreferences(into: .standard)
 let claude = StatusController(provider: .claude)
 let codex = StatusController(provider: .codex)
 claude.startAppServices()

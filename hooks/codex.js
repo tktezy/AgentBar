@@ -5,15 +5,15 @@ const os = require("node:os");
 const path = require("node:path");
 const cp = require("node:child_process");
 
-const root = path.join(os.homedir(), ".claude", "statusbar");
+const root = path.join(os.homedir(), ".agentbar");
 const dir = path.join(root, "codex.d");
 const quit = path.join(root, "quit-intent");
 
 function wake() {
   if (fs.existsSync(quit)) return;
-  const check = cp.spawnSync("/usr/bin/pgrep", ["-x", "ClaudeStatusBar"], { stdio: "ignore" });
+  const check = cp.spawnSync("/usr/bin/pgrep", ["-x", "AgentBar"], { stdio: "ignore" });
   if (check.status === 1) {
-    cp.spawn("/usr/bin/open", ["-g", "-b", "com.local.claudestatusbar"],
+    cp.spawn("/usr/bin/open", ["-g", "-b", "com.local.agentbar"],
       { stdio: "ignore", detached: true }).on("error", () => {}).unref();
   }
 }
