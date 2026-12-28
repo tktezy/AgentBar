@@ -314,10 +314,16 @@ final class CopyRowView: NSView {
 
 final class StatusController: NSObject, NSMenuDelegate {
     let statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
-    let stateDir = (NSHomeDirectory() as NSString).appendingPathComponent(".claude/statusbar/state.d")
+    enum Provider: String {
+        case claude = "Claude Code"
+        case codex = "Codex"
+
+        func key(_ name: String) -> String { self == .claude ? name : "codex." + name }
+    }
+    let provider: Provider
+    let stateDir: String
     let claudeDesktopBundleID = "com.anthropic.claudefordesktop"
 
-    var pollTimer: Timer?
     var animTimer: Timer?
     var frameIdx = 0
     var markOutro = false
@@ -326,9 +332,7 @@ final class StatusController: NSObject, NSMenuDelegate {
     var notNeededSince: Date?
     let launchGrace: TimeInterval = 5   // settle time after launch before we may quit
     let idleQuitDelay: TimeInterval = 3 // "not needed" must persist this long before quitting
-    // "Hide idle after" setting (seconds): hide a resting session's ROW once it's been quiet this long.
-    // Render-only — it never deletes the file or affects liveness (that's pid-driven now), and the
-    // most-recent session is always kept visible (floor at one). 0 = Never. Defaults to 30 min.
+    // Only used to reap legacy session files without a process ID.
     var stalePruneAge: TimeInterval { UserDefaults.standard.object(forKey: "hideIdleAfter") as? Double ?? 900 }
 
     struct Session {
@@ -336,9 +340,7 @@ final class StatusController: NSObject, NSMenuDelegate {
         var cwd: String         // session working directory; "" on pre-upgrade files
         var entrypoint: String  // CLAUDE_CODE_ENTRYPOINT: "cli", "claude-desktop", …
         var termProgram: String // TERM_PROGRAM for CLI sessions: "Apple_Terminal", "iTerm.app", …
-        var pid: Int32          // the session's `claude` process; kill(pid,0) drives liveness. 0 = pre-upgrade file.
-        var started: Bool       // true once the session had real activity (a prompt/tool); a merely-opened
-                                // conversation seeds started=false and stays out of the dropdown.
+        var pid: Int32          // the session's host process; kill(pid,0) drives liveness. 0 = pre-upgrade file.
         var startedAt: Double, ts: Double
         var eff: String = ""   // effective state, recomputed once per tick in evaluate()
         var branch: String = ""      // git branch (or short SHA when detached); "" outside a repo
@@ -354,7 +356,6 @@ final class StatusController: NSObject, NSMenuDelegate {
             self.entrypoint = o["entrypoint"] as? String ?? ""
             self.termProgram = o["term_program"] as? String ?? ""
             self.pid = Int32(truncatingIfNeeded: (o["pid"] as? NSNumber)?.intValue ?? 0)
-            self.started = o["started"] as? Bool ?? false
             self.startedAt = (o["startedAt"] as? NSNumber)?.doubleValue ?? 0
             self.ts = (o["ts"] as? NSNumber)?.doubleValue ?? 0
         }
@@ -377,7 +378,7 @@ final class StatusController: NSObject, NSMenuDelegate {
 
     let brand = NSColor(srgbRed: 0.851, green: 0.467, blue: 0.341, alpha: 1) // #d97757, Anthropic's official "Orange" accent
     let amber = NSColor(srgbRed: 0.95, green: 0.73, blue: 0.18, alpha: 1) // "awaiting permission" yellow dot
-    let frames: [NSImage] = StatusController.loadFrames()
+    lazy var frames: [NSImage] = StatusController.loadFrames()
     let spriteFPS: Double = 9 // tune: 8 frames per loop -> ~0.9s/cycle
 
     enum AnimStyle: String { case web, code, crab, mark }
@@ -474,6 +475,7 @@ final class StatusController: NSObject, NSMenuDelegate {
     var markBodyCount: Int { markSequence.count - (workingMarkStrips.first { $0.name == "ex40" }?.frames ?? 0) }
 
     var fps: Double {
+        if provider == .codex { return 2 }
         switch animStyle {
         case .web: return spriteFPS
         case .code: return Double(codeGlyphs.count * codeSub) / codeCycle
@@ -482,6 +484,7 @@ final class StatusController: NSObject, NSMenuDelegate {
         }
     }
     var frameCount: Int {
+        if provider == .codex { return 2 }
         switch animStyle {
         case .web: return max(1, frames.count)
         case .code: return codeGlyphs.count * codeSub
@@ -491,23 +494,28 @@ final class StatusController: NSObject, NSMenuDelegate {
     }
     var loopStart: Int { animStyle == .mark ? markLoopStart : 0 }
 
-    override init() {
+    init(provider: Provider, stateDir: String? = nil) {
+        self.provider = provider
+        let folder = provider == .claude ? "state.d" : "codex.d"
+        self.stateDir = stateDir ?? (NSHomeDirectory() as NSString).appendingPathComponent(".claude/statusbar/" + folder)
         super.init()
+        statusItem.isVisible = false
         let d = UserDefaults.standard
-        if d.object(forKey: "showTimer") != nil { showTimer = d.bool(forKey: "showTimer") }
-        if d.object(forKey: "iconSystem") != nil { iconSystem = d.bool(forKey: "iconSystem") }
-        if d.object(forKey: "showLabel") != nil { showLabel = d.bool(forKey: "showLabel") }
-        if d.object(forKey: "soundThreshold") != nil { soundThreshold = d.double(forKey: "soundThreshold") }
-        if let s = d.string(forKey: "animStyle"), let st = AnimStyle(rawValue: s) { animStyle = st }
-        loadMarkConfig()
+        if d.object(forKey: provider.key("showTimer")) != nil { showTimer = d.bool(forKey: provider.key("showTimer")) }
+        if d.object(forKey: provider.key("showLabel")) != nil { showLabel = d.bool(forKey: provider.key("showLabel")) }
+        if d.object(forKey: provider.key("soundThreshold")) != nil { soundThreshold = d.double(forKey: provider.key("soundThreshold")) }
+        if provider == .claude {
+            iconSystem = d.bool(forKey: "iconSystem")
+            if let s = d.string(forKey: "animStyle"), let st = AnimStyle(rawValue: s) { animStyle = st }
+            loadMarkConfig()
+        }
         let menu = NSMenu()
         menu.delegate = self
         statusItem.menu = menu
-        render(label: "", color: iconColor, animate: false, startedAt: 0)
-        let t = Timer(timeInterval: 0.4, repeats: true) { [weak self] _ in self?.tick() }
-        RunLoop.main.add(t, forMode: .common)
-        pollTimer = t
-        tick()
+    }
+
+    // One-time app setup, shared by both menu bar items.
+    func startAppServices() {
         observeDesktopApp()
         try? FileManager.default.removeItem(atPath: (NSHomeDirectory() as NSString).appendingPathComponent(".claude/statusbar/quit-intent"))
         removeOldNamedBundle()
@@ -651,17 +659,24 @@ final class StatusController: NSObject, NSMenuDelegate {
     // to live-update the per-session elapsed clocks. menuNeedsUpdate rebuilds the rows on each open.
     func menuWillOpen(_ menu: NSMenu) {
         menuIsOpen = true
+        checkForUpdate() // once daily, shared by both providers
     }
     func menuDidClose(_ menu: NSMenu) {
         menuIsOpen = false
         sessionMenuItems.removeAll()
     }
 
-    // The session SET only changes on reopen (NSMenu can't add/remove rows reliably mid-track).
+    // Hide completed rows immediately. Add new rows on reopen because NSMenu
+    // can't reliably insert items while tracking.
     func refreshOpenMenuRows() {
         let now = Date().timeIntervalSince1970
         for (item, id) in sessionMenuItems {
-            guard let s = sessions[id], let v = item.view as? SessionRowView else { continue }
+            guard let s = sessions[id], priority(of: s.eff) > 0 else {
+                item.isHidden = true
+                continue
+            }
+            item.isHidden = false
+            guard let v = item.view as? SessionRowView else { continue }
             let eff = s.eff.isEmpty ? effectiveState(s, now: now) : s.eff
             configureSessionRow(v, s, eff: eff)
         }
@@ -669,7 +684,6 @@ final class StatusController: NSObject, NSMenuDelegate {
 
     func menuNeedsUpdate(_ menu: NSMenu) {
         menu.removeAllItems()
-        checkForUpdate() // refreshes the update cache for next open (gated to once a day)
 
         // Branches otherwise refresh only on hook events, so re-read on open (one tiny file read per
         // session) to catch a checkout made while a session sat idle.
@@ -680,35 +694,14 @@ final class StatusController: NSObject, NSMenuDelegate {
 
         sessionMenuItems.removeAll()
         let now = Date().timeIntervalSince1970
-        // Gate ONLY the desktop app: opening/clicking a conversation there seeds an idle session without
-        // real activity (the click-through clutter), so a desktop session stays out of the dropdown until
-        // a prompt/tool fires (started=true). CLI / terminal / editor sessions are launched deliberately,
-        // so they surface the moment they start. Any active state counts as started too (and covers
-        // pre-upgrade files with no flag).
-        let allOrdered = sessions.values.sorted { $0.ts > $1.ts }   // most-recent first
-        let ordered = allOrdered.filter { s in
-                let eff = s.eff.isEmpty ? effectiveState(s, now: now) : s.eff
-                let resting = !(eff == "permission" || eff == "thinking" || eff == "tool")
-                let gated = s.entrypoint == "claude-desktop"   // only the desktop app is gated
-                return !gated || s.started || !resting
-            }
-        // Hide rows idle past the threshold, but ALWAYS keep the most-recent started session (floor at
-        // one) so the dropdown never goes empty while a session is alive. Hiding is render-only; the file
-        // (and thus liveness) is untouched — see stalePruneAge and the pid-driven reap in evaluate().
-        var visible = ordered.filter { s in
-            let eff = s.eff.isEmpty ? effectiveState(s, now: now) : s.eff
-            let resting = !(eff == "permission" || eff == "thinking" || eff == "tool")
-            return !(stalePruneAge > 0 && resting && now - s.ts > stalePruneAge)
-        }
-        if visible.isEmpty, let lead = ordered.first { visible = [lead] }   // floor: never empty while alive
-
+        let visible = sessions.values.filter { priority(of: $0.eff) > 0 }.sorted { $0.ts > $1.ts }
         if !visible.isEmpty {
-            menu.addItem(header("Sessions"))
+            menu.addItem(header(provider.rawValue + " sessions"))
             for s in visible {
                 let eff = s.eff.isEmpty ? effectiveState(s, now: now) : s.eff
                 let view = SessionRowView(id: s.id, width: CGFloat(uiConfig()["boxWidth"] ?? 300))
                 let sid = s.id, ep = s.entrypoint, tp = s.termProgram
-                view.onClick = { [weak self] in menu.cancelTracking(); self?.openSession(sid, entrypoint: ep, termProgram: tp) }
+                view.onClick = { [weak self, weak menu] in menu?.cancelTracking(); self?.openSession(sid, entrypoint: ep, termProgram: tp) }
                 configureSessionRow(view, s, eff: eff)
                 let it = NSMenuItem()
                 it.view = view
@@ -716,50 +709,48 @@ final class StatusController: NSObject, NSMenuDelegate {
                 sessionMenuItems.append((it, s.id))  // kept so tick() can live-update the timers
             }
             menu.addItem(.separator())
-        } else if desktopRunning {
-            // No live session to pin, but the desktop app is up — give a way to jump back in.
-            menu.addItem(header("Sessions"))
-            let open = NSMenuItem(title: "Open Claude", action: #selector(openClaude), keyEquivalent: "")
-            open.target = self
-            menu.addItem(open)
-            menu.addItem(.separator())
         }
 
         menu.addItem(header("Options"))
         menu.addItem(toggleRow(title: "Show timer", isOn: showTimer) { [weak self] on in
-            self?.showTimer = on
-            UserDefaults.standard.set(on, forKey: "showTimer")
-            self?.applyTitle()
+            guard let self else { return }
+            self.showTimer = on
+            UserDefaults.standard.set(on, forKey: self.provider.key("showTimer"))
+            self.applyTitle()
         })
         menu.addItem(toggleRow(title: "Show text", isOn: showLabel) { [weak self] on in
-            self?.showLabel = on
-            UserDefaults.standard.set(on, forKey: "showLabel")
-            self?.evaluate()
+            guard let self else { return }
+            self.showLabel = on
+            UserDefaults.standard.set(on, forKey: self.provider.key("showLabel"))
+            self.evaluate()
         })
 
-        let animParent = NSMenuItem(title: "Animation", action: nil, keyEquivalent: "")
-        let animSub = NSMenu()
-        for (style, name) in [(AnimStyle.web, "Spark"), (AnimStyle.code, "Unicode"), (AnimStyle.crab, "Clawd™"), (AnimStyle.mark, "Orbit")] {
-            let it = NSMenuItem(title: name, action: #selector(chooseStyle(_:)), keyEquivalent: "")
-            it.target = self
-            it.representedObject = style.rawValue
-            it.state = animStyle == style ? .on : .off
-            animSub.addItem(it)
-        }
-        animParent.submenu = animSub
-        menu.addItem(animParent)
+        if provider == .claude {
+            let animParent = NSMenuItem(title: "Animation", action: nil, keyEquivalent: "")
+            let animSub = NSMenu()
+            for (style, name) in [(AnimStyle.web, "Spark"), (AnimStyle.code, "Unicode"), (AnimStyle.crab, "Clawd™"), (AnimStyle.mark, "Orbit")] {
+                let it = NSMenuItem(title: name, action: #selector(chooseStyle(_:)), keyEquivalent: "")
+                it.target = self
+                it.representedObject = style.rawValue
+                it.state = animStyle == style ? .on : .off
+                animSub.addItem(it)
+            }
+            animParent.submenu = animSub
+            menu.addItem(animParent)
 
-        let colorParent = NSMenuItem(title: "Color", action: nil, keyEquivalent: "")
-        let colorSub = NSMenu()
-        for (sys, name) in [(false, "Orange"), (true, "System")] {
-            let it = NSMenuItem(title: name, action: #selector(chooseColor(_:)), keyEquivalent: "")
-            it.target = self
-            it.representedObject = sys
-            it.state = iconSystem == sys ? .on : .off
-            colorSub.addItem(it)
+            let colorParent = NSMenuItem(title: "Color", action: nil, keyEquivalent: "")
+            let colorSub = NSMenu()
+            for (sys, name) in [(false, "Orange"), (true, "System")] {
+                let it = NSMenuItem(title: name, action: #selector(chooseColor(_:)), keyEquivalent: "")
+                it.target = self
+                it.representedObject = sys
+                it.state = iconSystem == sys ? .on : .off
+                colorSub.addItem(it)
+            }
+            colorParent.submenu = colorSub
+            menu.addItem(colorParent)
+
         }
-        colorParent.submenu = colorSub
-        menu.addItem(colorParent)
 
         let soundParent = NSMenuItem(title: "Completion Sound", action: nil, keyEquivalent: "")
         let soundSub = NSMenu()
@@ -911,13 +902,11 @@ final class StatusController: NSObject, NSMenuDelegate {
         return s.project.isEmpty ? "session" : s.project
     }
 
-    // CLAUDE_CODE_ENTRYPOINT -> a short all-caps badge tag.
-    // Every surface collapses to a 3-letter pill: the desktop app is APP, everything else (cli,
-    // vscode, cursor, windsurf, …) is a terminal/editor context, so CLI. Keeps pills uniform.
+    // Don't infer a surface for unclassified Codex sessions.
     func surfaceTag(_ entrypoint: String) -> String {
         switch entrypoint {
-        case "claude-desktop": return "APP"
-        case "":               return ""
+        case "claude-desktop", "codex-desktop": return "APP"
+        case "codex", "":      return ""
         default:               return "CLI"
         }
     }
@@ -1030,9 +1019,9 @@ final class StatusController: NSObject, NSMenuDelegate {
         NSApp.terminate(nil)
     }
 
-    @objc func openClaude() {
+    func openDesktop(_ bundleID: String) {
         let ws = NSWorkspace.shared
-        if let url = ws.urlForApplication(withBundleIdentifier: "com.anthropic.claudefordesktop") {
+        if let url = ws.urlForApplication(withBundleIdentifier: bundleID) {
             ws.openApplication(at: url, configuration: NSWorkspace.OpenConfiguration())
         }
     }
@@ -1043,7 +1032,8 @@ final class StatusController: NSObject, NSMenuDelegate {
     // CLI session: bring its terminal APP to the front (zero permission). Targeting the exact
     // window/tab needs a one-time Automation grant, deferred to the opt-in build (issue #19).
     func openSession(_ id: String, entrypoint: String, termProgram: String) {
-        if entrypoint == "claude-desktop" { openClaude(); return }
+        if entrypoint == "claude-desktop" { openDesktop(claudeDesktopBundleID); return }
+        if entrypoint == "codex-desktop" { openDesktop("com.openai.codex"); return }
         // Map TERM_PROGRAM to a name `open -a` understands; most terminals match verbatim.
         let app: String
         switch termProgram {
@@ -1072,7 +1062,7 @@ final class StatusController: NSObject, NSMenuDelegate {
     @objc func chooseSound(_ sender: NSMenuItem) {
         guard let n = sender.representedObject as? NSNumber else { return }
         soundThreshold = n.doubleValue
-        UserDefaults.standard.set(soundThreshold, forKey: "soundThreshold")
+        UserDefaults.standard.set(soundThreshold, forKey: provider.key("soundThreshold"))
     }
 
     @objc func chooseStyle(_ sender: NSMenuItem) {
@@ -1090,7 +1080,6 @@ final class StatusController: NSObject, NSMenuDelegate {
     // MARK: state polling
 
     func tick() {
-        checkLifecycle()
         reloadSessions()
         evaluate()
         if menuIsOpen { refreshOpenMenuRows() }
@@ -1199,14 +1188,21 @@ final class StatusController: NSObject, NSMenuDelegate {
         for id in Array(sessions.keys) {
             guard var s = sessions[id] else { continue }
             s.eff = effectiveState(s, now: now)   // compute once per tick; the menu + tooltip reuse it
-            // Reap on PROCESS death, not idle time: a session leaves only when its `claude` process is
-            // gone (closed/crashed terminal, quit app), so an idle-but-open session stays and the icon
-            // holds. Pre-upgrade files have no pid (0) — fall back to the old idle+age prune so they
-            // can't linger forever. This is also what keeps state.d self-cleaning (no growing cache).
+            // Reap on process death. An idle process can still begin another turn, so keep its
+            // state for the next update. Pre-upgrade files have no pid (0), so fall back to
+            // the old idle+age prune. Codex wakes us on the next prompt, so its done
+            // event only needs to survive until we've checked the completion sound.
             let dead = s.pid > 0 ? !pidAlive(s.pid)
                                  : (s.eff == "idle" && stalePruneAge > 0 && now - s.ts > stalePruneAge)
-            if dead {
-                try? FileManager.default.removeItem(atPath: (stateDir as NSString).appendingPathComponent(id + ".json"))
+            let finished = provider == .codex && s.state == "done"
+            if finished && completionEdge(s, now: now) { chime = true }
+            if dead || finished {
+                // Don't delete a newer hook update that arrived after reloadSessions.
+                let path = (stateDir as NSString).appendingPathComponent(id + ".json")
+                let attrs = try? FileManager.default.attributesOfItem(atPath: path)
+                if let mtime = attrs?[.modificationDate] as? Date, mtime == fileMTimes[id + ".json"] {
+                    try? FileManager.default.removeItem(atPath: path)
+                }
                 sessions[id] = nil; fileMTimes[id + ".json"] = nil; prevState[id] = nil; sessionWord[id] = nil; turnStart[id] = nil
                 continue
             }
@@ -1243,9 +1239,24 @@ final class StatusController: NSObject, NSMenuDelegate {
             let pa = priority(of: a.eff), pb = priority(of: b.eff)
             return pa == pb ? a.ts < b.ts : pa < pb
         }
-        statusItem.button?.toolTip = lead.map(sessionMenuLine)  // names repo + surface + state on hover
-
-        guard let lead = lead else { renderResting(); return }
+        guard let lead, priority(of: lead.eff) > 0 else {
+            if statusItem.isVisible {
+                statusItem.menu?.cancelTracking()
+                statusItem.isVisible = false
+                animTimer?.invalidate()
+                animTimer = nil
+                frameIdx = 0
+                markOutro = false
+                startedAt = 0
+                activeBase = ""
+                lastTitleText = nil
+                statusItem.button?.image = nil
+                statusItem.button?.toolTip = nil
+            }
+            return
+        }
+        if !statusItem.isVisible { statusItem.isVisible = true }
+        statusItem.button?.toolTip = provider.rawValue + " · " + sessionMenuLine(lead)
         switch lead.eff {
         case "permission":
             render(label: statusText(lead, eff: lead.eff), color: amber, animate: false, startedAt: 0, dot: true)
@@ -1307,9 +1318,7 @@ final class StatusController: NSObject, NSMenuDelegate {
         }
     }
 
-    func sessionCount() -> Int { stateFileNames().count }
-
-    // Liveness probe: is this session's `claude` process still alive? kill(pid,0) returns 0 if the
+    // Liveness probe: is this session's process still alive? kill(pid,0) returns 0 if the
     // process exists; EPERM = exists but not ours (won't happen, same user); ESRCH = gone.
     func pidAlive(_ pid: Int32) -> Bool {
         if pid <= 0 { return false }
@@ -1318,16 +1327,19 @@ final class StatusController: NSObject, NSMenuDelegate {
 
     // Stay while Claude desktop is open OR a session is active; otherwise quit after a
     // short debounced grace (warmup-session churn must not kill us).
-    func checkLifecycle() {
+    func checkLifecycle(codex: StatusController) {
         let now = Date()
         if now.timeIntervalSince(launchedAt) < launchGrace { return }
-        if desktopRunning || sessionCount() > 0 {
+        if desktopRunning || !sessions.isEmpty || !codex.sessions.isEmpty {
             notNeededSince = nil
             return
         }
         if let since = notNeededSince {
             if now.timeIntervalSince(since) >= idleQuitDelay {
-                if claudeDesktopRunningLive() { desktopRunning = true; notNeededSince = nil; return }
+                if claudeDesktopRunningLive() || !stateFileNames().isEmpty || !codex.stateFileNames().isEmpty {
+                    notNeededSince = nil
+                    return
+                }
                 NSApp.terminate(nil)
             }
         } else {
@@ -1373,6 +1385,7 @@ final class StatusController: NSObject, NSMenuDelegate {
         if animate {
             markOutro = false
             if animTimer == nil {
+                button.image = iconImage(color: color, frame: frameIdx)
                 let t = Timer(timeInterval: 1.0 / fps, repeats: true) { [weak self] _ in self?.animStep() }
                 RunLoop.main.add(t, forMode: .common)
                 animTimer = t
@@ -1381,7 +1394,7 @@ final class StatusController: NSObject, NSMenuDelegate {
             markOutro = false
             animTimer?.invalidate(); animTimer = nil
             frameIdx = 0
-            button.image = dotIcon(color: color)
+            button.image = provider == .codex ? codexIcon(color: amber, cursor: true) : dotIcon(color: color)
         } else if markOutro {
             ()
         } else if animStyle == .mark, animTimer != nil, frameIdx >= markLoopStart {
@@ -1478,6 +1491,7 @@ final class StatusController: NSObject, NSMenuDelegate {
     }
 
     func buildIconImage(color: NSColor?, frame: Int) -> NSImage {
+        if provider == .codex { return codexIcon(color: nil, cursor: frame == 0) }
         if animStyle == .web { return tint(frames, color: color, frame: frame) }
         if animStyle == .crab { return crabIcon(color: color, frame: frame) }
         if animStyle == .mark { return markIcon(color: color, frame: frame) }
@@ -1542,7 +1556,7 @@ final class StatusController: NSObject, NSMenuDelegate {
         }
     }
 
-    let logoSet: [NSImage] = Data(base64Encoded: claudeLogoPNG).flatMap(NSImage.init(data:)).map { [$0] } ?? []
+    lazy var logoSet: [NSImage] = Data(base64Encoded: claudeLogoPNG).flatMap(NSImage.init(data:)).map { [$0] } ?? []
     func restingIcon(color: NSColor?) -> NSImage {
         if animStyle == .crab { return crabIcon(color: color, frame: 0) }
         if animStyle == .mark, let logo = logoSet.first {
@@ -1615,6 +1629,29 @@ final class StatusController: NSObject, NSMenuDelegate {
         return img
     }
 
+    // A terminal prompt with a blinking cursor. Keep the outline for permission
+    // requests so both providers remain identifiable when both need attention.
+    func codexIcon(color: NSColor?, cursor: Bool) -> NSImage {
+        let img = NSImage(size: NSSize(width: 18, height: 18), flipped: false) { _ in
+            (color ?? .black).setStroke()
+            let path = NSBezierPath(roundedRect: NSRect(x: 1, y: 2, width: 16, height: 14), xRadius: 4, yRadius: 4)
+            path.lineWidth = 1.6
+            path.lineCapStyle = .round
+            path.lineJoinStyle = .round
+            path.move(to: NSPoint(x: 5, y: 12))
+            path.line(to: NSPoint(x: 8, y: 9))
+            path.line(to: NSPoint(x: 5, y: 6))
+            if cursor {
+                path.move(to: NSPoint(x: 10, y: 6))
+                path.line(to: NSPoint(x: 13, y: 6))
+            }
+            path.stroke()
+            return true
+        }
+        img.isTemplate = color == nil
+        return img
+    }
+
     func dotIcon(color: NSColor?) -> NSImage {
         let s: CGFloat = 18, d: CGFloat = 9
         let img = NSImage(size: NSSize(width: s, height: s), flipped: false) { _ in
@@ -1646,7 +1683,22 @@ final class StatusController: NSObject, NSMenuDelegate {
     }
 }
 
+#if STATUS_BAR_TESTS
+runStatusBarTests()
+#else
 let app = NSApplication.shared
 app.setActivationPolicy(.accessory)
-let controller = StatusController()
+let claude = StatusController(provider: .claude)
+let codex = StatusController(provider: .codex)
+claude.startAppServices()
+
+// Both snapshots are refreshed before making a single application-wide quit decision.
+let poll = Timer(timeInterval: 0.4, repeats: true) { _ in
+    claude.tick()
+    codex.tick()
+    claude.checkLifecycle(codex: codex)
+}
+RunLoop.main.add(poll, forMode: .common)
+poll.fire()
 app.run()
+#endif
